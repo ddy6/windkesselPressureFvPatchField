@@ -183,6 +183,18 @@ namespace Foam
         windkesselPressureFvPatchScalarField,
         dictionary
     );
+
+    addToRunTimeSelectionTable(
+        fvPatchScalarField,
+        windkesselPressureFvPatchScalarField,
+        patch
+    );
+
+    addToRunTimeSelectionTable(
+        fvPatchScalarField,
+        windkesselPressureFvPatchScalarField,
+        patchMapper
+    );
 } // namespace Foam
 
 // ************************************************************************* //
