@@ -1,4 +1,0 @@
-SOURCE = \
-windkesselPressureFvPatchField.C \
-
-# sources

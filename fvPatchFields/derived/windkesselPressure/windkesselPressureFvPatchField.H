@@ -5,6 +5,7 @@
 #include "dictionary.H"
 #include "volFields.H"
 #include "fvMesh.H"
+#include "windkesselState.H"
 
 namespace Foam
 {
@@ -22,11 +23,9 @@ protected:
     scalar Rc_;
     scalar P_downstream_;
 
-    // history state
+    // Keep the user-specified seed independent of the restart state.
     scalar initialPC_;
-    scalar P_C_old_;
-    scalar Q_old_;
-    
+    windkesselState<scalar, label> state_;
 
 public:
 
@@ -67,7 +66,7 @@ public:
     );
 
     // clone
-    virtual tmp<fvPatchField<Type>> clone() const
+    virtual tmp<fvPatchField<Type>> clone() const override
     {
         return tmp<fvPatchField<Type>>
         (
@@ -78,7 +77,7 @@ public:
     virtual tmp<fvPatchField<Type>> clone
     (
         const DimensionedField<Type, volMesh>& iF
-    ) const
+    ) const override
     {
         return tmp<fvPatchField<Type>>
         (
@@ -87,7 +86,7 @@ public:
     }
 
     // boundary‐condition update & write
-    virtual void updateCoeffs();
+    virtual void updateCoeffs() override;
     virtual void write(Ostream& os) const override;
 
 };

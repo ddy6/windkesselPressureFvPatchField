@@ -11,15 +11,15 @@
 #include "windkesselPressureFvPatchField.H"
 #include "fvPatch.H"
 #include "volFields.H"
-#include "surfaceFields.H"
+#include "PstreamReduceOps.H"
 #include "Time.H"
 #include "IOstreams.H"
 #include "dictionary.H"
 #include "fvPatchField.H"
 #include "fixedValueFvPatchField.H"
 #include "token.H"
-
-
+#include <cmath>
+#include <limits>
 
 namespace Foam
 {
@@ -35,7 +35,7 @@ windkesselPressureFvPatchField<Type>::windkesselPressureFvPatchField
     Rp_(0.0), C_(0.0), Rc_(0.0),
     P_downstream_(0.0),
     initialPC_(10.0),
-    P_C_old_(0.0), Q_old_(0.0)
+    state_(initialPC_, this->db().time().timeIndex())
 {}
 
 template<class Type>
@@ -50,7 +50,7 @@ windkesselPressureFvPatchField<Type>::windkesselPressureFvPatchField
     fixedValueFvPatchField<Type>(ptf, p, iF, mapper),
     Rp_(ptf.Rp_), C_(ptf.C_), Rc_(ptf.Rc_),
     P_downstream_(ptf.P_downstream_), initialPC_(ptf.initialPC_),
-    P_C_old_(ptf.P_C_old_), Q_old_(ptf.Q_old_)
+    state_(ptf.state_)
 {}
 
 template<class Type>
@@ -67,15 +67,27 @@ windkesselPressureFvPatchField<Type>::windkesselPressureFvPatchField
     Rc_(readScalar(dict.lookup("Rc"))),
     P_downstream_(dict.lookupOrDefault<scalar>("P_downstream", 0.0)),
     initialPC_(dict.lookupOrDefault<scalar>("initialPC", scalar(10.0))),
-    // When reconstructing from a time dir, use the written 'initialPC' as a seed:
-    P_C_old_(dict.lookupOrDefault<scalar>("initialPC", initialPC_)),
-    Q_old_(0.0)
+    state_
+    (
+        dict.lookupOrDefault<scalar>("capacitorPressure", initialPC_),
+        this->db().time().timeIndex()
+    )
 {
-    if (Rp_ <= 0 || C_ <= 0 || Rc_ < 0)
+    if
+    (
+        !std::isfinite(Rp_) || Rp_ <= 0
+     || !std::isfinite(C_) || C_ <= 0
+     || !std::isfinite(Rc_) || Rc_ < 0
+     || !std::isfinite(P_downstream_) || !std::isfinite(initialPC_)
+     || !std::isfinite(state_.pressure())
+    )
     {
         FatalErrorInFunction
-            << "Invalid Windkessel parameters:\n"
+            << "Invalid Windkessel parameters on patch " << p.name() << nl
             << "  Rp: " << Rp_ << ", C: " << C_ << ", Rc: " << Rc_
+            << ", P_downstream: " << P_downstream_
+            << ", initialPC: " << initialPC_
+            << ", capacitorPressure: " << state_.pressure()
             << exit(FatalError);
     }
 }
@@ -90,7 +102,7 @@ windkesselPressureFvPatchField<Type>::windkesselPressureFvPatchField
     Rp_(ptf.Rp_), C_(ptf.C_), Rc_(ptf.Rc_),
     P_downstream_(ptf.P_downstream_),
     initialPC_(ptf.initialPC_),
-    P_C_old_(ptf.P_C_old_), Q_old_(ptf.Q_old_)
+    state_(ptf.state_)
 {}
 
 template<class Type>
@@ -104,7 +116,7 @@ windkesselPressureFvPatchField<Type>::windkesselPressureFvPatchField
     Rp_(ptf.Rp_), C_(ptf.C_), Rc_(ptf.Rc_),
     P_downstream_(ptf.P_downstream_),
     initialPC_(ptf.initialPC_),
-    P_C_old_(ptf.P_C_old_), Q_old_(ptf.Q_old_)
+    state_(ptf.state_)
 {}
 
 //**************************************************************//
@@ -114,52 +126,67 @@ void windkesselPressureFvPatchField<Type>::updateCoeffs()
 {
     if (this->updated()) return;
 
-    const scalar dt = this->db().time().deltaTValue();
-    const fvPatch& p = this->patch();
-    const auto& Upf =
-        p.lookupPatchField<volVectorField, vector>("U");
-    const auto& Sf = p.boundaryMesh().mesh().Sf();
-
-    scalar Q = 0;
-    label startFace = p.start();
-    forAll(p.faceCells(), i)
+    const Time& time = this->db().time();
+    const label timeIndex = time.timeIndex();
+    if (state_.atInitialTime(timeIndex))
     {
-        Q += (Upf[i] & Sf[startFace + i]);
+        // Retain the loaded patch value until the solver advances time.
+        fixedValueFvPatchField<Type>::updateCoeffs();
+        return;
     }
 
-    scalar P_Rc    = Rc_*Q;
-    scalar Q_Rp    = (P_C_old_ - P_downstream_)/Rp_;
-    scalar Q_C     = Q - Q_Rp;
-    scalar P_C_new = P_C_old_ + (Q_C*dt/C_);
+    const scalar dt = time.deltaTValue();
+    const fvPatch& p = this->patch();
+    // Forward Euler requires |1 - dt/(Rp C)| < 1 for capacitor decay.
+    if (!std::isfinite(dt) || dt <= 0 || dt >= 2*Rp_*C_)
+    {
+        FatalErrorInFunction
+            << "Windkessel on patch " << p.name()
+            << " requires 0 < deltaT < 2*Rp*C. Got deltaT = " << dt
+            << ", Rp*C = " << Rp_*C_
+            << exit(FatalError);
+    }
 
-    Type Pval = P_Rc + P_C_new;
-    this->operator==(Pval);
+    const auto& Upf = p.lookupPatchField<volVectorField, vector>("U");
+    const vectorField& Sf = p.Sf();
+    scalar Q = 0;
+    forAll(Upf, i)
+    {
+        Q += Upf[i] & Sf[i];
+    }
+    // Every rank participates, including ranks with no faces on this patch.
+    reduce(Q, sumOp<scalar>());
 
+    const scalar pc = state_.update(timeIndex, dt, Q, Rp_, C_, P_downstream_);
+    const scalar pressure = pc + Rc_*Q;
+    if (!std::isfinite(pc) || !std::isfinite(pressure))
+    {
+        FatalErrorInFunction
+            << "Non-finite Windkessel pressure on " << p.name()
+            << " at time index " << timeIndex << ", Q = " << Q
+            << exit(FatalError);
+    }
+
+    this->operator==(Type(pressure));
     fixedValueFvPatchField<Type>::updateCoeffs();
-
-    P_C_old_ = P_C_new;
-    Q_old_   = Q;
 }
 
 template<class Type>
-void Foam::windkesselPressureFvPatchField<Type>::write(Ostream& os) const
+void windkesselPressureFvPatchField<Type>::write(Ostream& os) const
 {
-    // Write base entries (type, value header, etc.)
+    // Preserve the scalar coefficients and state across ASCII restarts.
+    const auto precision = os.precision();
+    os.precision(std::numeric_limits<scalar>::max_digits10);
     fixedValueFvPatchField<Type>::write(os);
-
-    // Write your coefficients with proper keywords and semicolons
     os.writeKeyword("Rp")           << Rp_            << token::END_STATEMENT << nl;
     os.writeKeyword("Rc")           << Rc_            << token::END_STATEMENT << nl;
     os.writeKeyword("C")            << C_             << token::END_STATEMENT << nl;
     os.writeKeyword("P_downstream") << P_downstream_  << token::END_STATEMENT << nl;
-
-    // Write the configured initial capacitor pressure (not the evolving state)
     os.writeKeyword("initialPC")    << initialPC_     << token::END_STATEMENT << nl;
-
-    // Finally the patch field values
-    this->writeEntry("value", os);
+    os.writeKeyword("capacitorPressure")
+        << state_.pressure() << token::END_STATEMENT << nl;
+    os.precision(precision);
 }
-// Close the long namespace that wraps your method definitions
 } // namespace Foam
 
 // ---- registration (end of file) -------------------
